@@ -112,7 +112,7 @@
   function closeSheet() {
     $$('video', sheet).forEach((v) => v.pause());
     sheet.hidden = true; sheetBg.hidden = true; sheet.innerHTML = '';
-    state.editPlan = null; state.editPlanOrig = null; state.clipJob = null;
+    state.editPlan = null; state.editPlanOrig = null; state.clipJob = null; state.foodAI = null;
     syncNav();
   }
   sheetBg.addEventListener('click', () => goBack());
@@ -240,10 +240,10 @@
   async function foodSheet(mode) {
     const meals = (await DB.all('meals')).sort((a, b) => (b.used || 0) - (a.used || 0) || a.name.localeCompare(b.name));
     mode = mode || (meals.length ? 'saved' : 'quick');
+    if (mode === 'photo') return drawFoodPhoto();
     openSheet(`
       <h2>Essen eintragen</h2>
-      <div class="seg"><button data-act="foodMode" data-mode="saved" class="${mode === 'saved' ? 'on' : ''}">Gespeichert</button>
-        <button data-act="foodMode" data-mode="quick" class="${mode === 'quick' ? 'on' : ''}">Schnell eintragen</button></div>
+      ${foodSeg(mode)}
       ${mode === 'saved' ? `
         ${meals.length > 5 ? '<input class="in search" id="mealSearch" placeholder="Suchen…" autocomplete="off">' : ''}
         ${meals.length ? `<div class="list" id="mealPick">${meals.map((m) => `
@@ -265,6 +265,134 @@
     const s = $('#mealSearch');
     if (s) s.addEventListener('input', () => { const q = s.value.trim().toLowerCase(); $$('#mealPick .row').forEach((r) => { r.hidden = !r.dataset.name.includes(q); }); });
   }
+
+  const foodSeg = (mode) => `<div class="seg"><button data-act="foodMode" data-mode="saved" class="${mode === 'saved' ? 'on' : ''}">Gespeichert</button>
+        <button data-act="foodMode" data-mode="quick" class="${mode === 'quick' ? 'on' : ''}">Schnell</button>
+        <button data-act="foodMode" data-mode="photo" class="${mode === 'photo' ? 'on' : ''}">📷 KI-Foto</button></div>`;
+
+  // ---------------------------------------------------------------- food photo AI
+  // Photos of the nutrition label and/or the food -> Claude reads/estimates kcal + protein.
+  const FOOD_SCHEMA = {
+    type: 'object',
+    properties: {
+      food_name: { type: 'string', description: 'Kurzer deutscher Name des Lebensmittels/Gerichts' },
+      portion_description: { type: 'string', description: 'Beschreibung der gegessenen Portion, z. B. "1 Becher", "halbe Packung"' },
+      portion_grams: { type: 'number', description: 'Geschätzte gegessene Menge in Gramm (bzw. ml)' },
+      kcal: { type: 'number', description: 'Kalorien der gegessenen Portion' },
+      protein_g: { type: 'number', description: 'Protein der gegessenen Portion in Gramm' },
+      kcal_per_100g: { type: 'number', description: 'kcal pro 100 g laut Etikett oder typischem Wert, 0 wenn unbekannt' },
+      protein_per_100g: { type: 'number', description: 'Protein pro 100 g laut Etikett oder typischem Wert, 0 wenn unbekannt' },
+      label_read: { type: 'boolean', description: 'true, wenn Werte von einem Nährwert-Etikett abgelesen wurden' },
+      confidence: { type: 'string', enum: ['hoch', 'mittel', 'niedrig'] },
+      note: { type: 'string', description: 'Kurzer Hinweis auf Deutsch, höchstens 20 Wörter, z. B. was geschätzt wurde' },
+    },
+    required: ['food_name', 'portion_description', 'portion_grams', 'kcal', 'protein_g', 'kcal_per_100g', 'protein_per_100g', 'label_read', 'confidence', 'note'],
+    additionalProperties: false,
+  };
+
+  // downscale a photo to a JPEG (max 1280 px) for the AI and the preview
+  function photoToJpeg(file, max = 1280) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        const k = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+        const c = document.createElement('canvas');
+        c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(url);
+        const dataUrl = c.toDataURL('image/jpeg', 0.82);
+        resolve({ dataUrl, data: dataUrl.split(',')[1] });
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Foto konnte nicht gelesen werden')); };
+      img.src = url;
+    });
+  }
+
+  async function askFoodAI(userContent) {
+    const { default: Anthropic } = await import('./vendor/anthropic-sdk.mjs');
+    const client = new Anthropic({ apiKey: state.settings.apiKey, dangerouslyAllowBrowser: true });
+    const f = state.foodAI;
+    f.messages.push({ role: 'user', content: userContent });
+    const response = await client.beta.messages.create({
+      model: 'claude-opus-5-5',
+      max_tokens: 16000,
+      betas: ['server-side-fallback-2026-07-01'],
+      fallbacks: 'default',
+      system: 'Du bist ein Ernährungs-Assistent in einer Fitness-App. Du bekommst Fotos von Nährwert-Etiketten und/oder Lebensmitteln bzw. Gerichten. ' +
+        'Lies Nährwerte vom Etikett ab, wenn eines zu sehen ist (Werte pro 100 g bzw. 100 ml). Ohne Etikett nimm realistische typische Werte. ' +
+        'Schätze die gegessene Menge anhand des Fotos und der Angaben des Nutzers; wenn der Nutzer eine Menge nennt, hat sie Vorrang. ' +
+        'Berechne Kalorien und Protein für genau diese Menge. Antworte auf Deutsch. Bei Korrekturen des Nutzers gib die vollständige, aktualisierte Antwort.',
+      output_config: { format: { type: 'json_schema', schema: FOOD_SCHEMA } },
+      messages: f.messages,
+    });
+    if (response.stop_reason === 'refusal') { f.messages.pop(); throw new Error('Die KI konnte dieses Foto nicht auswerten.'); }
+    f.messages.push({ role: 'assistant', content: response.content });
+    const r = JSON.parse(response.content.filter((b) => b.type === 'text').map((b) => b.text).join(''));
+    f.result = { ...r, grams: Math.round(num(r.portion_grams)), kcalVal: Math.round(num(r.kcal)), proteinVal: Math.round(num(r.protein_g) * 10) / 10 };
+    return f.result;
+  }
+
+  function drawFoodPhoto() {
+    const f = state.foodAI || (state.foodAI = { images: [], note: '', messages: [], result: null, busy: false, error: '' });
+    const r = f.result;
+    if (!state.settings.apiKey) {
+      openSheet(`<h2>Essen eintragen</h2>${foodSeg('photo')}
+        <div class="card empty"><b>KI-Schlüssel fehlt</b>Für die Foto-Erkennung brauchst du einen eigenen Anthropic-API-Schlüssel (ca. 1–3 Cent pro Foto, nicht im Claude-Abo enthalten). Trag ihn in den Einstellungen unter „KI“ ein.</div>
+        <button class="btn" data-act="settings">Zu den Einstellungen</button>`, { noFocus: true });
+      return;
+    }
+    openSheet(`
+      <h2>Essen eintragen</h2>
+      ${foodSeg('photo')}
+      <p class="hint" style="margin-top:-4px">Fotografiere das <b>Nährwert-Etikett</b> und/oder das <b>Essen</b>. Die KI liest die Werte ab und schätzt deine Portion.</p>
+      <div class="photo-row">
+        ${f.images.map((im, i) => `<div class="ph"><img src="${im.dataUrl}" alt=""><button data-act="foodPhotoDel" data-i="${i}" aria-label="Foto entfernen">✕</button></div>`).join('')}
+        ${f.images.length < 4 ? `<button class="photo-add" data-act="foodPhotoAdd" aria-label="Foto hinzufügen">${ICON.plus}</button>` : ''}
+      </div>
+      ${!r ? `
+        <label class="f"><span>Wie viel hast du gegessen? (optional)</span><input class="in" id="faNote" value="${esc(f.note)}" placeholder="z. B. halbe Packung, ca. 200 g, 1 Teller" autocomplete="off"></label>
+        ${f.error ? `<p class="hint" style="color:var(--danger)">${esc(f.error)}</p>` : ''}
+        <button class="btn ai-btn" data-act="foodAnalyze" ${f.images.length && !f.busy ? '' : 'disabled style="opacity:.5"'}>${f.busy ? 'KI rechnet…' : '✨ Kalorien & Protein berechnen'}</button>
+        ${f.busy ? '<div class="spinner"></div>' : ''}
+      ` : `
+        <div class="card ai-result">
+          <p class="hint" style="margin:0 0 10px"><span class="ai-tag">KI · ${r.label_read ? 'vom Etikett' : 'geschätzt'} · Sicherheit ${esc(r.confidence)}</span>${r.note ? ` ${esc(r.note)}` : ''}</p>
+          <label class="f"><span>Lebensmittel</span><input class="in" id="faName" value="${esc(r.food_name)}" autocomplete="off"></label>
+          <div class="grid3">
+            <label><span class="mini">Menge (g)</span><input class="in" id="faGrams" inputmode="decimal" value="${r.grams}"></label>
+            <label><span class="mini">kcal</span><input class="in" id="faKcal" inputmode="decimal" value="${r.kcalVal}"></label>
+            <label><span class="mini">Protein (g)</span><input class="in" id="faProtein" inputmode="decimal" value="${String(r.proteinVal).replace('.', ',')}"></label>
+          </div>
+          <div class="per100" style="margin-top:8px">${esc(r.portion_description)}${num(r.kcal_per_100g) ? ` · pro 100 g: ${fmt(r.kcal_per_100g)} kcal, ${kg(r.protein_per_100g)} g Protein – Menge ändern rechnet neu` : ''}</div>
+        </div>
+        <label class="check"><input type="checkbox" id="faSave"> Als Mahlzeit speichern</label>
+        <button class="btn" data-act="foodAISave">Eintragen</button>
+        <div class="section-title">Nachfragen / korrigieren</div>
+        <div style="display:flex;gap:8px">
+          <input class="in" id="faAsk" placeholder="z. B. es waren eher 300 g, ohne Soße" autocomplete="off" style="flex:1">
+          <button class="btn small ai-btn" data-act="foodAsk" ${f.busy ? 'disabled style="opacity:.5"' : ''}>${f.busy ? '…' : 'Senden'}</button>
+        </div>
+        ${f.error ? `<p class="hint" style="color:var(--danger)">${esc(f.error)}</p>` : ''}
+        <button class="btn secondary" data-act="foodPhotoReset" style="margin-top:14px">Neues Foto</button>
+      `}
+    `, { noFocus: true, keepScroll: true });
+    const g = $('#faGrams');
+    if (g && r) g.addEventListener('input', () => {
+      const grams = num(g.value);
+      if (num(r.kcal_per_100g) > 0) $('#faKcal').value = Math.round((num(r.kcal_per_100g) * grams) / 100);
+      if (num(r.protein_per_100g) > 0) $('#faProtein').value = String(Math.round((num(r.protein_per_100g) * grams) / 10) / 10).replace('.', ',');
+    });
+  }
+
+  $('#foodPhotoInput').addEventListener('change', async (e) => {
+    const files = [...e.target.files]; e.target.value = '';
+    if (!files.length || !state.foodAI) return;
+    for (const file of files.slice(0, 4 - state.foodAI.images.length)) {
+      try { state.foodAI.images.push(await photoToJpeg(file)); } catch (err) { toast(err.message); }
+    }
+    drawFoodPhoto();
+  });
 
   async function addEntry(name, kcal, protein) {
     await DB.put('entries', { id: uid(), date: state.date, name, kcal: num(kcal), protein: num(protein), time: Date.now() });
@@ -1024,8 +1152,8 @@
         <label class="f"><span>Pause nach jedem Satz</span><select class="in" id="sRest">${[0, 60, 90, 120, 180].map((v) => `<option value="${v}" ${num(state.settings.restSec) === v ? 'selected' : ''}>${v ? durStr(v) + ' min' : 'aus'}</option>`).join('')}</select></label>
       </div>
       <button class="btn" data-act="settingsSave">Speichern</button>
-      <div class="section-title">KI-Videoerkennung</div>
-      <p class="hint">Mit einem eigenen Anthropic-API-Schlüssel erkennt die KI Übungen in deinen Videos und schneidet einen 2–3 s Clip. Es werden nur ein paar kleine Einzelbilder gesendet, nicht das Video. Kosten ca. 1–3 Cent pro Video, abgerechnet über dein Anthropic-Konto (nicht über das Claude-Abo). Den Schlüssel bekommst du auf platform.claude.com. Er wird nur auf diesem iPhone gespeichert.</p>
+      <div class="section-title">KI (Fotos & Videos)</div>
+      <p class="hint">Mit einem eigenen Anthropic-API-Schlüssel berechnet die KI Kalorien & Protein aus Fotos (Etikett/Essen) und erkennt Übungen in deinen Videos. Es werden nur ein paar kleine Einzelbilder gesendet, nicht das Video. Kosten ca. 1–3 Cent pro Video, abgerechnet über dein Anthropic-Konto (nicht über das Claude-Abo). Den Schlüssel bekommst du auf platform.claude.com. Er wird nur auf diesem iPhone gespeichert.</p>
       <label class="f"><span>API-Schlüssel</span><input class="in" id="sKey" type="password" autocomplete="off" placeholder="sk-ant-…" value="${esc(state.settings.apiKey || '')}"></label>
       <button class="btn secondary" data-act="settingsSave">Schlüssel speichern</button>
       <div class="section-title">Sicherung</div>
@@ -1072,6 +1200,37 @@
     dayToday: () => { state.date = today(); render(); },
     addFood: () => foodSheet(),
     foodMode: (d) => foodSheet(d.mode),
+    foodPhotoAdd: () => $('#foodPhotoInput').click(),
+    foodPhotoDel: (d) => { state.foodAI.images.splice(+d.i, 1); drawFoodPhoto(); },
+    foodPhotoReset: () => { state.foodAI = null; drawFoodPhoto(); },
+    foodAnalyze: async () => {
+      const f = state.foodAI; if (!f || !f.images.length || f.busy) return;
+      f.note = ($('#faNote') && $('#faNote').value.trim()) || '';
+      f.busy = true; f.error = ''; f.messages = []; drawFoodPhoto();
+      const content = [];
+      f.images.forEach((im, i) => { content.push({ type: 'text', text: `Foto ${i + 1}` }); content.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: im.data } }); });
+      content.push({ type: 'text', text: f.note ? `Angabe des Nutzers zur gegessenen Menge: ${f.note}` : 'Der Nutzer hat keine Menge angegeben – schätze die Portion auf dem Foto (oder 1 übliche Portion).' });
+      let Anthropic = null;
+      try { Anthropic = (await import('./vendor/anthropic-sdk.mjs')).default; await askFoodAI(content); }
+      catch (err) { f.error = aiErrorText(err, Anthropic); }
+      f.busy = false; if (state.foodAI === f) drawFoodPhoto();
+    },
+    foodAsk: async () => {
+      const f = state.foodAI; if (!f || !f.result || f.busy) return;
+      const q = $('#faAsk').value.trim(); if (!q) { $('#faAsk').focus(); return; }
+      f.busy = true; f.error = ''; drawFoodPhoto();
+      let Anthropic = null;
+      try { Anthropic = (await import('./vendor/anthropic-sdk.mjs')).default; await askFoodAI([{ type: 'text', text: `Korrektur/Frage: ${q}` }]); }
+      catch (err) { f.error = aiErrorText(err, Anthropic); }
+      f.busy = false; if (state.foodAI === f) drawFoodPhoto();
+    },
+    foodAISave: async () => {
+      const name = $('#faName').value.trim() || 'Essen', kcal = num($('#faKcal').value), protein = num($('#faProtein').value), grams = num($('#faGrams').value);
+      if (!kcal && !protein) { toast('Bitte Kalorien prüfen'); return; }
+      await addEntry(name, kcal, protein);
+      if ($('#faSave').checked) await DB.put('meals', { id: uid(), name: grams ? `${name} (${fmt(grams)} g)` : name, kcal, protein, createdAt: Date.now(), used: 1 });
+      closeSheet(); toast(`${name} eingetragen`); render();
+    },
     pickMeal: async (d) => {
       const m = await DB.get('meals', d.id); if (!m) return;
       await addEntry(m.name, m.kcal, m.protein);

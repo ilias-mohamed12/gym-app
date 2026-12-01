@@ -121,7 +121,7 @@ label.f span { display: block; font-size: 13px; font-weight: 700; color: var(--m
 .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
 .check { display: flex; align-items: center; gap: 10px; margin: 4px 4px 14px; font-weight: 600; }
 .check input { width: 22px; height: 22px; accent-color: var(--accent); }
-.seg { display: grid; grid-template-columns: 1fr 1fr; background: var(--field); border-radius: 12px; padding: 3px; margin-bottom: 14px; }
+.seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; background: var(--field); border-radius: 12px; padding: 3px; margin-bottom: 14px; }
 .seg button { border: 0; background: none; border-radius: 10px; min-height: 38px; font-weight: 700; color: var(--muted); }
 .seg button.on { background: var(--card); color: var(--text); box-shadow: var(--shadow); }
 .search { margin-bottom: 10px; }
@@ -212,3 +212,12 @@ label.f span { display: block; font-size: 13px; font-weight: 700; color: var(--m
 .back-btn svg { width: 22px; height: 22px; }
 .sheet-top-title { flex: 1; text-align: right; font-weight: 700; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sheet-x { position: absolute; top: 10px; right: 12px; width: 34px; height: 34px; border-radius: 50%; border: 0; background: var(--field); color: var(--muted); font-size: 16px; font-weight: 700; }
+
+/* food photo AI */
+.photo-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.photo-row .ph { position: relative; width: 76px; height: 76px; }
+.photo-row img { width: 76px; height: 76px; object-fit: cover; border-radius: 14px; display: block; }
+.photo-row .ph button { position: absolute; top: -6px; right: -6px; width: 24px; height: 24px; border-radius: 50%; border: 0; background: var(--text); color: var(--bg); font-size: 12px; font-weight: 800; }
+.photo-add { width: 76px; height: 76px; border-radius: 14px; border: 2px dashed var(--line); background: none; color: var(--muted); display: grid; place-items: center; }
+.ai-result { border: 2px solid color-mix(in srgb, #6366f1 40%, transparent); }
+.per100 { font-size: 13px; color: var(--muted); margin: -4px 4px 12px; }
