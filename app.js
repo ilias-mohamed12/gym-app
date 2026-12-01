@@ -196,6 +196,23 @@
   window.addEventListener('unhandledrejection', (e) => showError((e.reason && e.reason.message) || String(e.reason)));
 
   // ================================================================ TODAY
+  // hint to move data between Safari and the installed app
+  async function transferBanner() {
+    if (await kvGet('transferHintOff', false)) return '';
+    const standalone = isStandalone(), filled = await hasData();
+    if (standalone && !filled) return `<div class="card" style="border:2px solid var(--accent)">
+      <b>Daten aus Safari übernehmen?</b>
+      <p class="hint" style="margin:6px 0 10px">Hast du FitBox vorher in Safari benutzt? Öffne dort ⚙️ Einstellungen → „Daten kopieren“ und tippe dann hier:</p>
+      <button class="btn" data-act="pasteData">📥 Einfügen & übernehmen</button>
+      <button class="btn danger" data-act="hideTransfer" style="color:var(--muted)">Nein danke</button></div>`;
+    if (!standalone && filled) return `<div class="card" style="border:2px solid var(--accent)">
+      <b>Tipp: FitBox als App installieren</b>
+      <p class="hint" style="margin:6px 0 10px">1) Hier „Daten kopieren“ tippen · 2) Teilen → „Zum Home-Bildschirm“ · 3) In der App „Einfügen & übernehmen“.</p>
+      <button class="btn" data-act="copyData">📋 Daten kopieren</button>
+      <button class="btn danger" data-act="hideTransfer" style="color:var(--muted)">Ausblenden</button></div>`;
+    return '';
+  }
+
   async function renderToday() {
     setHeader(state.date === today() ? 'Heute' : dayLabel(state.date), { action: action('settings', ICON.gear) });
     const entries = (await DB.by('entries', 'date', state.date)).sort((a, b) => a.time - b.time);
@@ -226,6 +243,7 @@
           </div>
         </div>
       </div>
+      ${await transferBanner()}
       <button class="btn" data-act="addFood">${ICON.plus} Essen eintragen</button>
       <div class="section-title">Eingetragen</div>
       ${entries.length ? `<div class="list">${entries.map((e) => `
@@ -1156,7 +1174,11 @@
       <p class="hint">Mit einem eigenen Anthropic-API-Schlüssel berechnet die KI Kalorien & Protein aus Fotos (Etikett/Essen) und erkennt Übungen in deinen Videos. Es werden nur ein paar kleine Einzelbilder gesendet, nicht das Video. Kosten ca. 1–3 Cent pro Video, abgerechnet über dein Anthropic-Konto (nicht über das Claude-Abo). Den Schlüssel bekommst du auf platform.claude.com. Er wird nur auf diesem iPhone gespeichert.</p>
       <label class="f"><span>API-Schlüssel</span><input class="in" id="sKey" type="password" autocomplete="off" placeholder="sk-ant-…" value="${esc(state.settings.apiKey || '')}"></label>
       <button class="btn secondary" data-act="settingsSave">Schlüssel speichern</button>
-      <div class="section-title">Sicherung</div>
+      <div class="section-title">Daten übertragen (Safari ⇄ App)</div>
+      <p class="hint">Safari und die App auf dem Home-Bildschirm haben getrennte Speicher. So nimmst du deine Daten mit: dort, wo die Daten sind, auf „Daten kopieren“ tippen – dann im anderen auf „Einfügen & übernehmen“. Vorhandene Daten bleiben erhalten (Videos musst du neu hinzufügen).</p>
+      <button class="btn secondary" data-act="copyData">📋 Daten kopieren</button>
+      <button class="btn secondary" data-act="pasteData">📥 Einfügen & übernehmen</button>
+      <div class="section-title">Sicherung als Datei</div>
       <p class="hint">Deine Daten liegen nur auf diesem iPhone. Exportiere ab und zu eine Sicherung (ohne Videos) in die Dateien-App.</p>
       <button class="btn secondary" data-act="exportData">Sicherung exportieren</button>
       <button class="btn secondary" data-act="importData">Sicherung importieren</button>
@@ -1164,11 +1186,80 @@
     `, { noFocus: true });
   }
 
-  async function exportData() {
+  // all data except videos and the API key, as one JSON text
+  async function buildBackup() {
     const data = {};
     for (const s of DB.stores) if (s !== 'videos' && s !== 'blobs') data[s] = await DB.all(s);
     data.kv = data.kv.map((r) => (r.key === 'settings' ? { ...r, value: { ...r.value, apiKey: undefined } } : r));
-    const blob = new Blob([JSON.stringify({ app: 'FitBox', version: 1, exportedAt: new Date().toISOString(), data }, null, 1)], { type: 'application/json' });
+    return JSON.stringify({ app: 'FitBox', version: 1, exportedAt: new Date().toISOString(), data });
+  }
+  const hasData = async () => {
+    for (const st of ['entries', 'meals', 'plans', 'weights', 'workouts']) { if ((await DB.keys(st)).length) return true; }
+    return false;
+  };
+  const isStandalone = () => window.navigator.standalone === true || (window.matchMedia && matchMedia('(display-mode: standalone)').matches);
+
+  // merge a backup into the existing data (nothing is deleted)
+  async function mergeBackup(j) {
+    if (!j || j.app !== 'FitBox' || !j.data) throw new Error('Das sind keine FitBox-Daten');
+    const d = j.data, n = { entries: 0, meals: 0, plans: 0, workouts: 0, weights: 0 };
+    // folders: same name -> use the existing one
+    const folders = await DB.all('folders'), fmap = {};
+    for (const f of d.folders || []) {
+      const ex = folders.find((x) => x.name.toLowerCase() === f.name.toLowerCase());
+      if (ex) fmap[f.id] = ex.id; else { await DB.put('folders', f); folders.push(f); fmap[f.id] = f.id; }
+    }
+    const mapF = (id) => (id && fmap[id]) || id || '';
+    // plans: imported plan replaces a plan with the same name (keeps your weights from the backup)
+    const plans = await DB.all('plans');
+    for (const pl of d.plans || []) {
+      for (const ex of plans.filter((x) => x.name.toLowerCase() === pl.name.toLowerCase() && x.id !== pl.id)) await DB.del('plans', ex.id);
+      pl.exercises = (pl.exercises || []).map((e) => ({ ...e, folderId: mapF(e.folderId), videoId: '' }));
+      pl.warmFolders = (pl.warmFolders || []).map(mapF);
+      await DB.put('plans', pl); n.plans++;
+    }
+    // meals: skip exact duplicates
+    const meals = await DB.all('meals');
+    for (const m of d.meals || []) {
+      if (meals.some((x) => x.id === m.id || (x.name.toLowerCase() === m.name.toLowerCase() && num(x.kcal) === num(m.kcal)))) continue;
+      await DB.put('meals', m); n.meals++;
+    }
+    for (const e of d.entries || []) { if (!(await DB.get('entries', e.id))) { await DB.put('entries', e); n.entries++; } }
+    for (const w of d.workouts || []) { if (!(await DB.get('workouts', w.id))) { await DB.put('workouts', w); n.workouts++; } }
+    // body weight: a value already in this app for that day wins
+    for (const w of d.weights || []) { if (!(await DB.get('weights', w.date))) { await DB.put('weights', w); n.weights++; } }
+    // settings: keep this app's API key; take over a running workout only if none runs here
+    for (const r of d.kv || []) {
+      if (r.key === 'settings') { const cur = await kvGet('settings', {}); await kvSet('settings', { ...cur, ...r.value, apiKey: cur.apiKey || state.settings.apiKey || '' }); }
+      else if (r.key === 'activeWorkout') { if (!(await kvGet('activeWorkout', null)) && r.value) await kvSet('activeWorkout', r.value); }
+      else if (!(await DB.get('kv', r.key))) await DB.put('kv', r);
+    }
+    return n;
+  }
+  const mergeSummary = (n) => `Übernommen: ${n.entries} Einträge, ${n.meals} Mahlzeiten, ${n.plans} Pläne, ${n.workouts} Trainings, ${n.weights} Gewichtswerte.`;
+
+  // fallback when the clipboard is not available: show the text / a paste field
+  function transferTextSheet(mode, text = '') {
+    openSheet(mode === 'copy' ? `
+      <h2>Daten kopieren</h2>
+      <p class="hint">Text antippen → „Alles auswählen“ → „Kopieren“. Dann in der App unter Einstellungen „Einfügen & übernehmen“.</p>
+      <textarea class="in" id="trText" readonly style="min-height:180px;padding:12px;font-size:12px">${esc(text)}</textarea>` : `
+      <h2>Daten einfügen</h2>
+      <p class="hint">Lange ins Feld tippen → „Einfügen“ → „Übernehmen“.</p>
+      <textarea class="in" id="trText" style="min-height:180px;padding:12px;font-size:12px" placeholder="Hier einfügen…"></textarea>
+      <button class="btn" data-act="pasteFromField">Übernehmen</button>`, { noFocus: true });
+    const t = $('#trText'); if (mode === 'copy' && t) { t.focus(); t.select(); }
+  }
+  async function importText(text) {
+    let j;
+    try { j = JSON.parse(text); } catch { throw new Error('In der Zwischenablage sind keine FitBox-Daten. Erst dort, wo deine Daten sind, „Daten kopieren“ tippen.'); }
+    if (!confirm('Daten übernehmen?\nVorhandene Daten in dieser App bleiben erhalten.')) return;
+    const n = await mergeBackup(j);
+    await boot(); closeSheet(); alert('✅ ' + mergeSummary(n));
+  }
+
+  async function exportData() {
+    const blob = new Blob([await buildBackup()], { type: 'application/json' });
     const name = `fitbox-sicherung-${today()}.json`;
     const file = new File([blob], name, { type: 'application/json' });
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -1182,11 +1273,9 @@
     try {
       const j = JSON.parse(await f.text());
       if (j.app !== 'FitBox' || !j.data) throw new Error('kein FitBox-Backup');
-      if (!confirm('Sicherung importieren? Aktuelle Einträge, Mahlzeiten und Pläne werden ersetzt (Videos bleiben).')) return;
-      const keepKey = state.settings.apiKey;
-      for (const s of Object.keys(j.data)) { if (s === 'videos' || s === 'blobs' || !DB.stores.includes(s)) continue; await DB.clear(s); for (const o of j.data[s]) await DB.put(s, o); }
-      if (keepKey) { const st = { ...(await kvGet('settings', {})), apiKey: keepKey }; await kvSet('settings', st); }
-      await boot(); closeSheet(); toast('Sicherung importiert');
+      if (!confirm('Sicherung importieren?\nVorhandene Daten bleiben erhalten, die Sicherung wird dazugenommen.')) return;
+      const n = await mergeBackup(j);
+      await boot(); closeSheet(); alert('✅ ' + mergeSummary(n));
     } catch (err) { alert('Import fehlgeschlagen: ' + err.message); }
   });
 
@@ -1273,6 +1362,19 @@
       await kvSet('settings', state.settings); closeSheet(); toast('Gespeichert'); render();
     },
     exportData: () => exportData(),
+    copyData: async () => {
+      const text = await buildBackup();
+      try { await navigator.clipboard.writeText(text); alert('📋 Daten kopiert.\n\nJetzt die FitBox-App vom Home-Bildschirm öffnen → ⚙️ Einstellungen → „Einfügen & übernehmen“.'); }
+      catch { transferTextSheet('copy', text); }
+    },
+    pasteData: async () => {
+      let text = '';
+      try { text = await navigator.clipboard.readText(); } catch { return transferTextSheet('paste'); }
+      if (!text || !text.includes('"FitBox"')) return transferTextSheet('paste');
+      try { await importText(text); } catch (err) { alert(err.message); }
+    },
+    pasteFromField: async () => { try { await importText($('#trText').value.trim()); } catch (err) { alert(err.message); } },
+    hideTransfer: async () => { await kvSet('transferHintOff', true); render(); },
     importData: () => $('#importInput').click(),
     // meals
     newMeal: () => mealSheet(null),
