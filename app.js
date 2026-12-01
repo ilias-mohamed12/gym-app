@@ -566,7 +566,7 @@
   async function startWorkout(planId) {
     const plan = await DB.get('plans', planId); if (!plan) return;
     if (state.workout && !confirm('Es läuft schon ein Training. Verwerfen und neu starten?')) return;
-    const last = (await DB.all('workouts')).filter((w) => w.planId === planId).sort((a, b) => b.startedAt - a.startedAt)[0];
+    const last = (await DB.all('workouts')).filter((w) => w.planId === planId || (w.planName || '').toLowerCase() === plan.name.toLowerCase()).sort((a, b) => b.startedAt - a.startedAt)[0];
     state.workout = {
       id: uid(), planId, planName: plan.name, date: today(), startedAt: Date.now(),
       planNote: plan.note || '',
@@ -1210,14 +1210,25 @@
       if (ex) fmap[f.id] = ex.id; else { await DB.put('folders', f); folders.push(f); fmap[f.id] = f.id; }
     }
     const mapF = (id) => (id && fmap[id]) || id || '';
-    // plans: imported plan replaces a plan with the same name (keeps your weights from the backup)
-    const plans = await DB.all('plans');
+    // plans: same name -> merge into the existing plan (per exercise the higher weight wins)
+    const plans = await DB.all('plans'), pmap = {};
     for (const pl of d.plans || []) {
-      for (const ex of plans.filter((x) => x.name.toLowerCase() === pl.name.toLowerCase() && x.id !== pl.id)) await DB.del('plans', ex.id);
       pl.exercises = (pl.exercises || []).map((e) => ({ ...e, folderId: mapF(e.folderId), videoId: '' }));
       pl.warmFolders = (pl.warmFolders || []).map(mapF);
-      await DB.put('plans', pl); n.plans++;
+      const ex = plans.find((x) => x.id === pl.id) || plans.find((x) => x.name.toLowerCase() === pl.name.toLowerCase());
+      if (ex) {
+        pmap[pl.id] = ex.id;
+        for (const ie of pl.exercises) {
+          const ae = ex.exercises.find((e) => e.name.toLowerCase() === ie.name.toLowerCase());
+          if (ae) { if (num(ie.weight) > num(ae.weight)) ae.weight = ie.weight; }
+          else ex.exercises.push({ ...ie });
+        }
+        if (!(ex.warmFolders || []).length) ex.warmFolders = pl.warmFolders;
+        await DB.put('plans', ex);
+      } else { pmap[pl.id] = pl.id; await DB.put('plans', pl); plans.push(pl); }
+      n.plans++;
     }
+    const mapP = (id) => (id && pmap[id]) || id;
     // meals: skip exact duplicates
     const meals = await DB.all('meals');
     for (const m of d.meals || []) {
@@ -1225,18 +1236,49 @@
       await DB.put('meals', m); n.meals++;
     }
     for (const e of d.entries || []) { if (!(await DB.get('entries', e.id))) { await DB.put('entries', e); n.entries++; } }
-    for (const w of d.workouts || []) { if (!(await DB.get('workouts', w.id))) { await DB.put('workouts', w); n.workouts++; } }
+    for (const w of d.workouts || []) {
+      const cur = await DB.get('workouts', w.id);
+      if (!cur) { await DB.put('workouts', { ...w, planId: mapP(w.planId) }); n.workouts++; }
+      else if (cur.planId !== mapP(w.planId)) { cur.planId = mapP(w.planId); await DB.put('workouts', cur); }
+    }
     // body weight: a value already in this app for that day wins
     for (const w of d.weights || []) { if (!(await DB.get('weights', w.date))) { await DB.put('weights', w); n.weights++; } }
     // settings: keep this app's API key; take over a running workout only if none runs here
     for (const r of d.kv || []) {
       if (r.key === 'settings') { const cur = await kvGet('settings', {}); await kvSet('settings', { ...cur, ...r.value, apiKey: cur.apiKey || state.settings.apiKey || '' }); }
-      else if (r.key === 'activeWorkout') { if (!(await kvGet('activeWorkout', null)) && r.value) await kvSet('activeWorkout', r.value); }
+      else if (r.key === 'activeWorkout' && r.value) {
+        const aw = { ...r.value, planId: mapP(r.value.planId) };
+        const doneSets = (aw.exercises || []).reduce((a, e) => a + e.sets.filter((x) => x.done).length, 0);
+        const mine = await kvGet('activeWorkout', null);
+        if (!mine) await kvSet('activeWorkout', aw);
+        else if (mine.id !== aw.id && doneSets && !(await DB.get('workouts', aw.id))) {
+          // a workout that was not finished in the other place: keep its sets in the history
+          await DB.put('workouts', { ...aw, finishedAt: aw.startedAt + 60 * 60 * 1000, imported: true }); n.workouts++;
+        }
+      }
       else if (!(await DB.get('kv', r.key))) await DB.put('kv', r);
     }
+    n.filled = await fillWeightsFromHistory();
     return n;
   }
-  const mergeSummary = (n) => `Übernommen: ${n.entries} Einträge, ${n.meals} Mahlzeiten, ${n.plans} Pläne, ${n.workouts} Trainings, ${n.weights} Gewichtswerte.`;
+  // fill empty plan weights from the most recent workout with done sets for that exercise
+  async function fillWeightsFromHistory() {
+    const plans = await DB.all('plans');
+    const ws = (await DB.all('workouts')).sort((a, b) => b.startedAt - a.startedAt);
+    let changed = 0;
+    for (const pl of plans) {
+      let dirty = false;
+      for (const e of pl.exercises) {
+        if (num(e.weight) > 0) continue;
+        const w = ws.find((x) => (x.planId === pl.id || (x.planName || '').toLowerCase() === pl.name.toLowerCase()) && x.exercises.some((y) => y.name === e.name && bestWeight(y.sets) > 0));
+        if (!w) continue;
+        e.weight = kg(bestWeight(w.exercises.find((y) => y.name === e.name).sets)); dirty = true; changed++;
+      }
+      if (dirty) await DB.put('plans', pl);
+    }
+    return changed;
+  }
+  const mergeSummary = (n) => `Übernommen: ${n.entries} Einträge, ${n.meals} Mahlzeiten, ${n.plans} Pläne, ${n.workouts} Trainings, ${n.weights} Gewichtswerte.${n.filled ? ` ${n.filled} Gewichte im Plan aus deinem Verlauf ergänzt.` : ''}`;
 
   // fallback when the clipboard is not available: show the text / a paste field
   function transferTextSheet(mode, text = '') {
